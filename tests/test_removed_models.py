@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 #: No method of either client took or returned them, and the public document of API 1.20.11 does not
 #: define them. They came from the server's own document, most of them from the admin console and the
-#: dashboard sign-in.
+#: dashboard sign-in. The other 2 are the acknowledgements of the payment and carrier webhook receivers,
+#: held out below by their ``Ack`` suffix: no model of this package ends in it.
 REMOVED = (
     "AbuseReview",
     "AbuseReviewCreate",
@@ -81,9 +82,7 @@ REMOVED = (
     "SessionList",
     "SessionOut",
     "SwitchOrganization",
-    "TelnyxAck",
     "UserOut",
-    "WebhookAck",
     "faxforagents__api__routes__inbox__InboxItem",
     "faxforagents__api__schemas__InboxItem",
     "faxforagents__api__schemas__Me",
@@ -105,8 +104,9 @@ def saved_spec() -> dict[str, Any]:
 
 
 def test_no_removed_model_is_back_in_the_package() -> None:
-    assert len(set(REMOVED)) == len(REMOVED) == 70
+    assert len(set(REMOVED)) == len(REMOVED) == 68
     back = [name for name in REMOVED if hasattr(models, name) or name in models.__all__]
+    back += [name for name in [*models.__all__, *vars(models)] if name.endswith("Ack")]
     assert not back, "Removed in 0.10.0, back in faxforagents.models: " + ", ".join(back)
 
 
