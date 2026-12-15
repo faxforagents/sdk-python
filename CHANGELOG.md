@@ -1,8 +1,49 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 (2026-12-15)
 
-- The package lists Python 3.14 among its classifiers, and CI runs the unit tests on 3.14.
+Follows API 1.24.25. The saved spec has 180 operations and 193 schemas, merged three ways from the public document at 1.21.3.
+Every change applied with no conflict, and the local edits stay. The models are regenerated, and every operation has a method on both clients.
+
+One type is wider. `Balance.available_micro` is `int | None`, where it was `int`.
+An API key bound to a project never reads the wallet, and it reads `None` there when no budget is set on the project.
+0.11.2 raised a validation error on that balance. An organization-wide API key still reads an integer.
+A type checker now flags code that uses the value as an `int` without a check, so this is a minor version.
+
+New resource `projects`, a project per customer inside one organization: `list`, `create`, `get`, `update` and `usage`.
+`create` and `update` need `project:admin`, which only an owner holds. `update(archived=True)` archives a project for good.
+A refused archive raises `ConflictError`, and its `reason` is `default_project`, `active_numbers` or `open_holds`.
+
+New methods:
+
+- `billing.get_rate` reads the organization's agreement or coupon rate, with the live prices it gives.
+- `billing.authenticate_topup_session` answers the page where a cardholder confirms an automatic top-up with their bank (3-D Secure).
+- `numbers.cancel_order` cancels an order that waits for its documents. Its first-month hold is released.
+- `numbers.requirements` names the fields and documents a number in SE, GB or DE needs.
+- `numbers.list_requirement_submissions`, `create_requirement_submission`, `get_requirement_submission` and `update_requirement_submission` keep the holder's details.
+- `numbers.upload_requirement_document` takes bytes or a path and sends them base64. `numbers.submit_requirement_submission` starts the checks.
+
+New parameters, each sent only when given, so a call without them is the same request as in 0.11.2:
+
+- `identity.create_api_key` and `webhooks.create` take `project_id`. `agents.create` takes it through `AgentCreate`.
+- `numbers.create_order` takes `requirement_submission_id` and `number_type`. `numbers.inventory` takes the type `national`.
+- `billing.usage` takes `agent_id`, and its `group_by` takes `month` and `agent`.
+
+New fields, each optional, so an older payload still parses:
+
+- `ApiKey.project_bound`, `ApiKeyWithSecret.project_bound` and `Agent.project_bound` say whether the key or agent acts only inside its project.
+- `Webhook.project_id` is the project whose events it receives. `Balance` gains `scope`, `project_id` and `budgets`.
+- `TopupSession.status` reads `action_required` while the bank waits for the cardholder, with `action_required_at`. `AutoTopup` gains `action_required_session_id`.
+- `NumberOrder.requirement_submission_id`, `InventoryNumber.documents_required` and `Coverage.orderable_with_documents` cover the documents countries.
+- `Attempt.transmitted_sha256` is the hash of the file that attempt sent. `Grant.revoke_reason` says why a connection ended.
+- `UsageItem` gains `month` and `agent_id`.
+
+`PaymentRequiredError.environment` reads `details["environment"]`, `live` or `test`. Servers send it since API 1.24.24.
+Test credit cannot be bought, so `top_up_url` is for a person only on a live refusal.
+The public document requires the field. The saved spec leaves it optional, so a refusal from an older server still matches.
+An API key bound to a project gets no `available_micro` in those details.
+
+The package lists Python 3.14 among its classifiers, and CI runs the unit tests on 3.14.
 
 ## 0.11.2 (2026-11-17)
 

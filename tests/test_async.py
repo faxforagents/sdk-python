@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 import respx
 
-from faxforagents import AsyncClient, ConflictError, ScopeError
+from faxforagents import AsyncClient, ConflictError, PaymentRequiredError, ScopeError
 from tests.conftest import api_key_with_secret, delivery, error, fax_job, quote, topup_session
 
 
@@ -346,3 +348,99 @@ async def test_async_subscription_end_and_second_checkout(
     with pytest.raises(ConflictError) as exc:
         await aclient.billing.create_subscription_checkout()
     assert exc.value.reason == "plan_active"
+
+
+async def test_async_projects_documents_and_the_bank_check(
+    aclient: AsyncClient, api: respx.MockRouter
+) -> None:
+    """API 1.22.0 and 1.24.24 on the async client: projects, a requirement document, the 3-D Secure page,
+    the billing rate and the environment of a wallet refusal."""
+    pid = "proj_" + "a" * 32
+    proj = {
+        "id": pid,
+        "name": "Clinic North",
+        "is_default": False,
+        "status": "active",
+        "created_by": "user:usr_1",
+        "created_at": "2026-11-28T09:00:00Z",
+        "updated_at": "2026-11-28T09:00:00Z",
+        "archived_at": None,
+    }
+    made = api.post("/v1/projects").respond(201, json=proj)
+    api.get("/v1/projects").respond(200, json={"items": [proj]})
+    usage = api.get(f"/v1/projects/{pid}/usage").respond(
+        200,
+        json={
+            "environment": "live",
+            "from": "2026-11-01",
+            "to": "2026-12-31",
+            "group_by": ["month"],
+            "currency": "USD",
+            "items": [],
+            "totals": {"pages": 0, "jobs": 0, "amount_micro": 0},
+        },
+    )
+    assert (await aclient.projects.create("Clinic North")).id == pid
+    assert json.loads(made.calls.last.request.content) == {"name": "Clinic North"}
+    assert [p.name for p in (await aclient.projects.list()).items] == ["Clinic North"]
+    await aclient.projects.usage(pid, interval="month")
+    assert dict(usage.calls.last.request.url.params) == {"interval": "month"}
+
+    draft = {
+        "id": "nrs_1",
+        "environment": "test",
+        "country": "GB",
+        "number_type": "local",
+        "label": None,
+        "status": "draft",
+        "requirements": [],
+        "values": {},
+        "documents": [],
+        "complete": True,
+        "review_reason": None,
+        "rejected_by": None,
+        "checks": [],
+        "checked_at": None,
+        "submitted_at": None,
+        "delete_after": None,
+        "created_at": "2026-11-28T09:00:00Z",
+        "updated_at": "2026-11-28T09:00:00Z",
+    }
+    uploaded = api.post("/v1/requirement-submissions/nrs_1/documents").respond(201, json=draft)
+    await aclient.numbers.upload_requirement_document(
+        "nrs_1", requirement_id="doc-field", file=b"%PDF-1.7", filename="certificate.pdf"
+    )
+    assert json.loads(uploaded.calls.last.request.content) == {
+        "requirement_id": "doc-field",
+        "filename": "certificate.pdf",
+        "content_base64": "JVBERi0xLjc=",
+    }
+    api.post("/v1/number-orders/nor_1/cancellations").respond(
+        409, json=error("conflict", "this order no longer waits for its documents")
+    )
+    with pytest.raises(ConflictError):
+        await aclient.numbers.cancel_order("nor_1")
+
+    tid = topup_session()["id"]
+    api.post(f"/v1/topup-sessions/{tid}/authenticate").respond(
+        200, json={"url": None, "topup_session": topup_session(status="completed", url=None)}
+    )
+    assert (await aclient.billing.authenticate_topup_session(tid)).url is None
+    api.get("/v1/billing-rate").respond(200, json={"rate": None})
+    assert (await aclient.billing.get_rate()).rate is None
+
+    api.post("/v1/faxes").respond(
+        402,
+        json=error(
+            "insufficient_balance",
+            "the wallet does not cover this fax; top up first",
+            details={
+                "needed_micro": 39000,
+                "environment": "live",
+                "top_up_url": "https://app.example.test/billing",
+            },
+        ),
+    )
+    with pytest.raises(PaymentRequiredError) as refused:
+        await aclient.faxes.create(quote_id="quote_1")
+    assert refused.value.environment == "live"

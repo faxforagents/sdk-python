@@ -1339,3 +1339,412 @@ def test_the_number_the_workspace_pays_for(client: Client, api: respx.MockRouter
     ]
     assert client.numbers.get("num_1").included_with_workspace is True
     assert client.numbers.get("num_1").included_with_workspace is False
+
+
+def project(**over: object) -> dict[str, object]:
+    """The shape of ``project_json`` in ``projects/service.py`` of the server (API 1.22.0)."""
+    return {
+        "id": "proj_" + "a" * 32,
+        "name": "Clinic North",
+        "is_default": False,
+        "status": "active",
+        "created_by": "user:usr_1",
+        "created_at": "2026-11-28T09:00:00Z",
+        "updated_at": "2026-11-28T09:00:00Z",
+        "archived_at": None,
+        **over,
+    }
+
+
+def submission(**over: object) -> dict[str, object]:
+    """The shape of ``submission_json`` in ``numbers/requirements.py`` of the server (API 1.22.0)."""
+    base = "sandbox-se-local"
+    return {
+        "id": "nrs_1",
+        "environment": "test",
+        "country": "SE",
+        "number_type": "local",
+        "label": "Stockholm office",
+        "status": "draft",
+        "requirements": [
+            {
+                "id": f"{base}-name",
+                "name": "Company or person name",
+                "field_type": "textual",
+                "description": "The legal name of whoever will hold the number.",
+                "example": "Acme Records AB",
+                "provided": False,
+            },
+            {
+                "id": f"{base}-id",
+                "name": "Passport or ID",
+                "field_type": "document",
+                "description": "A copy of an identity document, PDF or image.",
+                "example": None,
+                "provided": False,
+            },
+        ],
+        "values": {},
+        "documents": [],
+        "complete": False,
+        "review_reason": None,
+        "rejected_by": None,
+        "checks": [],
+        "checked_at": None,
+        "submitted_at": None,
+        "delete_after": None,
+        "created_at": "2026-11-28T09:00:00Z",
+        "updated_at": "2026-11-28T09:00:00Z",
+        **over,
+    }
+
+
+def test_projects_are_listed_made_renamed_and_archived(client: Client, api: respx.MockRouter) -> None:
+    """API 1.22.0: a project per customer. Archiving is refused while the project holds numbers."""
+    pid = project()["id"]
+    listed = api.get("/v1/projects").respond(200, json={"items": [project(), project(is_default=True)]})
+    made = api.post("/v1/projects").respond(201, json=project())
+    changed = api.patch(f"/v1/projects/{pid}")
+    changed.side_effect = [
+        httpx.Response(200, json=project(name="Clinic South")),
+        httpx.Response(
+            409,
+            json=error(
+                "conflict", "release the project's numbers first", details={"reason": "active_numbers"}
+            ),
+        ),
+    ]
+    api.get(f"/v1/projects/{pid}").respond(
+        200, json=project(status="archived", archived_at="2026-12-01T00:00:00Z")
+    )
+
+    page = client.projects.list(include_archived=True)
+    assert [p.is_default for p in page.items] == [False, True]
+    assert listed.calls.last.request.url.params["include_archived"] == "true"
+    assert client.projects.list() and "include_archived" not in listed.calls.last.request.url.params
+
+    created = client.projects.create("Clinic North")
+    assert created.id == pid and created.status == "active"
+    assert json.loads(made.calls.last.request.content) == {"name": "Clinic North"}
+    assert len(made.calls.last.request.headers["idempotency-key"]) == 36
+
+    renamed = client.projects.update(pid, name="Clinic South", idempotency_key="k-rename")
+    assert renamed.name == "Clinic South"
+    assert json.loads(changed.calls.last.request.content) == {"name": "Clinic South"}
+    assert changed.calls.last.request.headers["idempotency-key"] == "k-rename"
+    with pytest.raises(ConflictError) as refused:
+        client.projects.update(pid, archived=True)
+    assert refused.value.reason == "active_numbers"
+    assert json.loads(changed.calls.last.request.content) == {"archived": True}
+    assert client.projects.get(pid).archived_at == "2026-12-01T00:00:00Z"
+
+
+def usage_report(**over: object) -> dict[str, object]:
+    """The shape ``billing/usage.py`` of the server answers (API 1.22.0)."""
+    return {
+        "environment": "live",
+        "from": "2026-12-01",
+        "to": "2026-12-31",
+        "group_by": ["day", "direction", "route", "project"],
+        "currency": "USD",
+        "items": [],
+        "totals": {"pages": 0, "jobs": 0, "amount_micro": 0},
+        **over,
+    }
+
+
+def test_project_usage_and_usage_by_agent(client: Client, api: respx.MockRouter) -> None:
+    """API 1.22.0: usage of one project per day or month, and the organization's usage by agent."""
+    pid = project()["id"]
+    one = api.get(f"/v1/projects/{pid}/usage").respond(
+        200,
+        json=usage_report(
+            group_by=["month", "direction"],
+            items=[
+                {"month": "2026-12", "direction": "outbound", "pages": 4, "jobs": 3, "amount_micro": 156000}
+            ],
+        ),
+    )
+    org = api.get("/v1/usage").respond(
+        200,
+        json=usage_report(
+            group_by=["agent"], items=[{"agent_id": "agt_1", "pages": 2, "jobs": 2, "amount_micro": 78000}]
+        ),
+    )
+    usage = client.projects.usage(pid, from_="2026-12-01", to="2026-12-31", interval="month")
+    assert usage.items[0].month == "2026-12"
+    assert dict(one.calls.last.request.url.params) == {
+        "from": "2026-12-01",
+        "to": "2026-12-31",
+        "interval": "month",
+    }
+    by_agent = client.billing.usage(group_by="agent", agent_id="agt_1")
+    assert by_agent.items[0].agent_id == "agt_1"
+    assert dict(org.calls.last.request.url.params) == {"group_by": "agent", "agent_id": "agt_1"}
+    client.billing.usage()
+    assert "agent_id" not in org.calls.last.request.url.params
+
+
+def test_a_key_and_a_webhook_bound_to_a_project(client: Client, api: respx.MockRouter) -> None:
+    """API 1.22.0: project_id binds a new key or webhook to a project. It is sent only when given."""
+    pid = project()["id"]
+    keys = api.post("/v1/api-keys")
+    keys.side_effect = [
+        httpx.Response(201, json=api_key_with_secret(project_id=pid, project_bound=True)),
+        httpx.Response(201, json=api_key_with_secret()),
+    ]
+    bound = client.identity.create_api_key("clinic", scopes=["fax:send"], project_id=pid)
+    assert bound.project_bound is True and bound.project_id == pid
+    assert json.loads(keys.calls[0].request.content)["project_id"] == pid
+    assert client.identity.create_api_key("plain").project_bound is False
+    assert "project_id" not in json.loads(keys.calls[1].request.content)
+
+    hooks = api.post("/v1/webhooks").respond(
+        201,
+        json={
+            "id": "wh_1",
+            "url": "https://example.com/hooks/fax",
+            "project_id": pid,
+            "description": None,
+            "event_types": ["fax.delivered"],
+            "status": "active",
+            "failing": False,
+            "previous_secret_expires_at": None,
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z",
+            "secret": "whsec_fixture",
+        },
+    )
+    hook = client.webhooks.create(url="https://example.com/hooks/fax", project_id=pid)
+    assert hook.project_id == pid
+    assert json.loads(hooks.calls.last.request.content) == {
+        "url": "https://example.com/hooks/fax",
+        "project_id": pid,
+    }
+    client.webhooks.create(url="https://example.com/hooks/fax")
+    assert "project_id" not in json.loads(hooks.calls.last.request.content)
+
+
+def test_the_balance_of_a_key_bound_to_a_project(client: Client, api: respx.MockRouter) -> None:
+    """API 1.22.0: a bound key never reads the wallet. With no budget, available_micro is null."""
+    pid = project()["id"]
+    route = api.get("/v1/balance")
+    route.side_effect = [
+        httpx.Response(
+            200,
+            json={
+                "environment": "live",
+                "currency": "USD",
+                "available_micro": None,
+                "held_micro": 39000,
+                "held_jobs": 1,
+                "top_up_url": None,
+                "scope": "project",
+                "project_id": pid,
+                "budgets": [],
+            },
+        ),
+        httpx.Response(
+            200,
+            json={"environment": "test", "currency": "USD", "available_micro": 100000000, "held_micro": 0},
+        ),
+    ]
+    bound = client.billing.balance()
+    assert bound.scope == "project" and bound.available_micro is None and bound.project_id == pid
+    assert bound.budgets == []
+    wallet = client.billing.balance()
+    assert wallet.scope == "organization" and wallet.available_micro == 100000000 and wallet.budgets is None
+
+
+def test_the_documents_of_a_number_in_sweden(client: Client, api: respx.MockRouter, tmp_path: object) -> None:
+    """API 1.22.0: the holder's details and documents, from the list of fields to the order."""
+    from pathlib import Path
+
+    asked = api.get("/v1/number-requirements").respond(
+        200,
+        json={
+            "country": "SE",
+            "number_type": "local",
+            "items": [{k: v for k, v in r.items() if k != "provided"} for r in submission()["requirements"]],
+            "note": "Test list: made-up fields of the same shape.",
+        },
+    )
+    made = api.post("/v1/requirement-submissions").respond(201, json=submission())
+    filled = api.patch("/v1/requirement-submissions/nrs_1").respond(200, json=submission(values={"x": "y"}))
+    uploaded = api.post("/v1/requirement-submissions/nrs_1/documents").respond(201, json=submission())
+    submitted = api.post("/v1/requirement-submissions/nrs_1/review-requests").respond(
+        200, json=submission(status="submitted")
+    )
+    api.get("/v1/requirement-submissions").respond(200, json={"items": [submission()]})
+    api.get("/v1/requirement-submissions/nrs_1").respond(200, json=submission(complete=True))
+
+    needed = client.numbers.requirements("SE", number_type="local")
+    assert [r.field_type for r in needed.items] == ["textual", "document"]
+    assert dict(asked.calls.last.request.url.params) == {"country": "SE", "type": "local"}
+
+    draft = client.numbers.create_requirement_submission(
+        country="SE", number_type="local", label="Stockholm office"
+    )
+    assert draft.status == "draft" and draft.requirements[0].provided is False
+    assert json.loads(made.calls.last.request.content) == {
+        "country": "SE",
+        "number_type": "local",
+        "label": "Stockholm office",
+    }
+
+    client.numbers.update_requirement_submission("nrs_1", values={"sandbox-se-local-name": "Acme Records AB"})
+    assert json.loads(filled.calls.last.request.content) == {
+        "values": {"sandbox-se-local-name": "Acme Records AB"}
+    }
+
+    client.numbers.upload_requirement_document(
+        "nrs_1", requirement_id="sandbox-se-local-id", file=b"%PDF-1.7"
+    )
+    assert json.loads(uploaded.calls.last.request.content) == {
+        "requirement_id": "sandbox-se-local-id",
+        "content_base64": "JVBERi0xLjc=",
+    }
+    path = Path(str(tmp_path)) / "passport.pdf"
+    path.write_bytes(b"%PDF-1.7")
+    client.numbers.upload_requirement_document("nrs_1", requirement_id="sandbox-se-local-id", file=path)
+    sent = json.loads(uploaded.calls.last.request.content)
+    assert sent["filename"] == "passport.pdf" and sent["content_base64"] == "JVBERi0xLjc="
+    assert len(uploaded.calls.last.request.headers["idempotency-key"]) == 36
+
+    assert client.numbers.submit_requirement_submission("nrs_1").status == "submitted"
+    assert submitted.calls.last.request.content == b""
+    assert [s.id for s in client.numbers.list_requirement_submissions().items] == ["nrs_1"]
+    assert client.numbers.get_requirement_submission("nrs_1").complete is True
+
+
+def test_an_order_that_waits_for_its_documents(client: Client, api: respx.MockRouter) -> None:
+    """API 1.22.0: the order names its submission, waits for it and can be canceled while it waits."""
+    orders = api.post("/v1/number-orders")
+    orders.side_effect = [
+        httpx.Response(
+            201,
+            json=number_order(
+                status="awaiting_documents",
+                country="SE",
+                e164="+46812345678",
+                requirement_submission_id="nrs_1",
+            ),
+        ),
+        httpx.Response(201, json=number_order(status="pending")),
+    ]
+    order = client.numbers.create_order(
+        e164="+46812345678", requirement_submission_id="nrs_1", number_type="local"
+    )
+    assert order.status == "awaiting_documents" and order.requirement_submission_id == "nrs_1"
+    assert json.loads(orders.calls[0].request.content) == {
+        "e164": "+46812345678",
+        "requirement_submission_id": "nrs_1",
+        "number_type": "local",
+    }
+    client.numbers.create_order(e164="+15550001000")
+    assert json.loads(orders.calls[1].request.content) == {"e164": "+15550001000"}
+
+    cancel = api.post("/v1/number-orders/nor_1/cancellations")
+    cancel.side_effect = [
+        httpx.Response(200, json=number_order(status="canceled")),
+        httpx.Response(409, json=error("conflict", "this order no longer waits for its documents")),
+    ]
+    assert client.numbers.cancel_order("nor_1").status == "canceled"
+    assert cancel.calls[0].request.content == b""
+    assert len(cancel.calls[0].request.headers["idempotency-key"]) == 36
+    with pytest.raises(ConflictError):
+        client.numbers.cancel_order("nor_1")
+
+    inventory = api.get("/v1/number-inventory").respond(
+        200,
+        json={
+            "country": "SE",
+            "number_type": "national",
+            "locality": None,
+            "items": [
+                {
+                    "e164": "+46812345678",
+                    "country": "SE",
+                    "number_type": "national",
+                    "locality": None,
+                    "monthly_micro": 2000000,
+                    "currency": "USD",
+                    "setup_micro": 0,
+                    "owned": False,
+                    "documents_required": True,
+                }
+            ],
+            "recurring_period": "month",
+            "note": "Test inventory.",
+        },
+    )
+    found = client.numbers.inventory(country="SE", number_type="national")
+    assert found.items[0].documents_required is True
+    assert inventory.calls.last.request.url.params["type"] == "national"
+
+
+def test_the_billing_rate_and_a_topup_the_bank_must_confirm(client: Client, api: respx.MockRouter) -> None:
+    """API 1.22.0 and 1.21.17: the agreement rate, and the 3-D Secure page of an automatic top-up."""
+    api.get("/v1/billing-rate").respond(200, json={"rate": None})
+    assert client.billing.get_rate().rate is None
+
+    tid = topup_session()["id"]
+    waiting = topup_session(
+        kind="auto", status="action_required", url=None, action_required_at="2026-11-23T08:00:00Z"
+    )
+    route = api.post(f"/v1/topup-sessions/{tid}/authenticate")
+    route.side_effect = [
+        httpx.Response(200, json={"url": "https://bank.example.test/3ds/1", "topup_session": waiting}),
+        httpx.Response(200, json={"url": None, "topup_session": topup_session(status="completed", url=None)}),
+        httpx.Response(409, json=error("conflict", "this top-up does not wait for the cardholder")),
+    ]
+    page = client.billing.authenticate_topup_session(tid, idempotency_key="k-3ds")
+    assert page.url == "https://bank.example.test/3ds/1"
+    assert page.topup_session.status == "action_required"
+    assert page.topup_session.action_required_at == "2026-11-23T08:00:00Z"
+    assert route.calls.last.request.headers["idempotency-key"] == "k-3ds"
+    assert route.calls.last.request.content == b""
+    assert client.billing.authenticate_topup_session(tid).url is None
+    with pytest.raises(ConflictError):
+        client.billing.authenticate_topup_session(tid)
+
+
+def test_a_wallet_refusal_names_the_environment(client: Client, api: respx.MockRouter) -> None:
+    """API 1.24.24: details.environment says whether the refused wallet is live or test. A key bound to a
+    project gets no available_micro (API 1.22.0)."""
+    route = api.post("/v1/faxes")
+    route.side_effect = [
+        httpx.Response(
+            402,
+            json=error(
+                "insufficient_balance",
+                "the wallet does not cover this fax; top up first",
+                details={
+                    "needed_micro": 39000,
+                    "top_up_url": "https://app.faxforagents.com/app/billing",
+                    "environment": "test",
+                },
+            ),
+        ),
+        httpx.Response(
+            402,
+            json=error(
+                "insufficient_balance",
+                "the wallet does not cover this fax; top up first",
+                details={"available_micro": 0, "needed_micro": 39000},
+            ),
+        ),
+    ]
+    with pytest.raises(PaymentRequiredError) as test_wallet:
+        client.faxes.create(quote_id="quote_1")
+    assert test_wallet.value.environment == "test"
+    assert test_wallet.value.top_up_url == "https://app.faxforagents.com/app/billing"
+    assert "available_micro" not in test_wallet.value.details
+    with pytest.raises(PaymentRequiredError) as older:
+        client.faxes.create(quote_id="quote_1")
+    assert older.value.environment is None
+    assert PaymentRequiredError(status=402, code="insufficient_balance", message="x").environment is None
+    weird = PaymentRequiredError(
+        status=402, code="insufficient_balance", message="x", details={"environment": 1}
+    )
+    assert weird.environment is None
