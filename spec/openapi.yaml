@@ -1,4 +1,4 @@
-# Fax for Agents API, refreshed from the public document of https://github.com/faxforagents/openapi at API 1.21.3.
+# Fax for Agents API, refreshed from the public document of https://github.com/faxforagents/openapi at API 1.24.25.
 # An operation reaches every schema here. 0.10.0 dropped 70 earlier schemas that no operation reached.
 # Existing SDK routes, model names and serializer additions are retained.
 openapi: 3.1.0
@@ -27,7 +27,7 @@ info:
   x-logo:
     url: https://faxforagents.com/brand/logo-512.png
     altText: Fax for Agents
-  version: 1.21.3
+  version: 1.24.25
 servers:
 - url: https://api.faxforagents.com
   description: Production (live and test keys)
@@ -64,6 +64,8 @@ tags:
   description: OCR, field extraction, classification and summaries of received faxes and documents, with saved schemas.
 - name: organizations
   description: The organizations the caller belongs to, the current one, data export and deletion requests.
+- name: projects
+  description: A project per customer inside one organization, with its own keys, webhooks, spending cap and usage.
 - name: members
   description: Members of the organization, their roles and invitations.
 - name: oauth
@@ -163,6 +165,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
         '410':
@@ -173,12 +177,6 @@ paths:
           $ref: '#/components/responses/UnprocessableContent'
         '429':
           $ref: '#/components/responses/TooManyRequests'
-        '404':
-          description: Not an id of this organization, or it was deleted (not_found).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
       parameters:
       - name: Idempotency-Key
         in: header
@@ -1234,9 +1232,9 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '402':
-          description: The wallet does not cover this fax (insufficient_balance). details names available_micro
-            and needed_micro, top_up_url where a person adds funds, and one_time_offer when the send can be paid
-            by card instead. Nothing was held.
+          description: The wallet does not cover this fax (insufficient_balance). details names needed_micro, available_micro
+            unless the key is bound to a project, and environment, live or test. It names top_up_url where a person
+            adds funds, and one_time_offer when the send can be paid by card instead. Nothing was held.
           content:
             application/json:
               schema:
@@ -2610,6 +2608,42 @@ paths:
         mutating: true
         idempotency_key: true
         agent_key_allowed: false
+  /v1/billing-rate:
+    get:
+      tags:
+      - billing
+      summary: Read the organization's agreement or coupon rate
+      operationId: get_billing_rate
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingRate'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '404':
+          description: Not an id of this organization, or it was deleted (not_found).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: billing:read
+      x-llm:
+        scope: billing:read
+        mutating: false
+        idempotency_key: false
+        agent_key_allowed: true
   /v1/topup-sessions:
     post:
       tags:
@@ -2748,14 +2782,14 @@ paths:
         required: false
         schema:
           type: boolean
-          description: Ask Stripe about the Checkout of an open top-up and answer its state as checkout_status.
-            The page Stripe returns the person to asks it, because the event that credits the wallet can arrive
-            seconds after the payment.
+          description: Ask the card processor about the Checkout of an open top-up and answer its state as checkout_status.
+            The page the person comes back to after paying asks it, because the event that credits the wallet can
+            arrive seconds after the payment.
           default: false
           title: Check Checkout
-        description: Ask Stripe about the Checkout of an open top-up and answer its state as checkout_status. The
-          page Stripe returns the person to asks it, because the event that credits the wallet can arrive seconds
-          after the payment.
+        description: Ask the card processor about the Checkout of an open top-up and answer its state as checkout_status.
+          The page the person comes back to after paying asks it, because the event that credits the wallet can
+          arrive seconds after the payment.
       responses:
         '200':
           description: Successful Response
@@ -2855,11 +2889,81 @@ paths:
         mutating: true
         idempotency_key: true
         agent_key_allowed: false
+  /v1/topup-sessions/{topup_session_id}/authenticate:
+    post:
+      tags:
+      - billing
+      summary: Send the cardholder to their bank to confirm an automatic top-up (3-D Secure)
+      description: 'For a top-up with status action_required: the card''s bank asked the cardholder to confirm an
+        automatic top-up. The answer''s url is the secure payment page for that confirmation. Send the person there
+        in a browser. That page brings them back to the top-up''s page, and the wallet is credited once the bank
+        confirms. Only a person can confirm, so an agent''s key is refused. A top-up already paid answers with url
+        null. Any other top-up answers 409.'
+      operationId: authenticate_topup_session
+      parameters:
+      - name: topup_session_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Topup Session Id
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 255
+        description: 'Replay the first successful response for the same request within 24 hours. Reusing the idempotency
+          header with a different request returns 409 idempotency_key_conflict. Responses include Idempotent-Replayed:
+          true on replay.'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TopupAuthentication'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/PaymentRequired'
+        '403':
+          description: 'The credential is valid and is not allowed to do this. scope_missing puts the scope in error.details.scope.
+            Other codes are agent_forbidden and approval_required. A session can also meet csrf_invalid and reauth_required.
+            A test key, or a session switched to Test, gets environment_not_billable here: the test wallet is never
+            funded, so billing takes live.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: billing:write
+      x-llm:
+        scope: billing:write
+        mutating: true
+        idempotency_key: true
+        agent_key_allowed: false
+        hint: 'For a top-up in action_required. Hand the answered url to a person: only the cardholder confirms
+          with their bank. A top-up already paid answers url null.'
   /v1/topup-sessions/{topup_session_id}/receipt:
     get:
       tags:
       - billing
-      summary: Stripe's receipt for a paid top-up (manual, setup or automatic)
+      summary: The card receipt for a paid top-up (manual, setup or automatic)
       operationId: get_topup_receipt
       parameters:
       - name: topup_session_id
@@ -3268,7 +3372,11 @@ paths:
     get:
       tags:
       - billing
-      summary: Usage rollups by day, direction, destination and project
+      summary: Usage rollups by day or month, direction, destination, project and agent
+      description: 'group_by takes a comma-separated subset of day, month, direction, route, project and agent.
+        Without it the answer groups by day, direction, route and project. Grouping or filtering by agent counts
+        sent faxes only, from the jobs themselves: a received fax has no agent. A key bound to a project reads its
+        own project only.'
       operationId: get_usage
       parameters:
       - name: from
@@ -3304,6 +3412,16 @@ paths:
           - type: string
           - type: 'null'
           title: Project Id
+      - name: agent_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Only the faxes this agent sent.
+          title: Agent Id
+        description: Only the faxes this agent sent.
       responses:
         '200':
           description: Successful Response
@@ -3315,18 +3433,14 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '410':
           $ref: '#/components/responses/Gone'
         '422':
           $ref: '#/components/responses/UnprocessableContent'
         '429':
           $ref: '#/components/responses/TooManyRequests'
-        '404':
-          description: Not an id of this organization, or it was deleted (not_found).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorEnvelope'
       security:
       - bearerAuth: []
       - apiKeyHeader: []
@@ -3484,7 +3598,7 @@ paths:
     get:
       tags:
       - billing
-      summary: Stripe invoices and receipts (hosted links)
+      summary: Invoices and receipts (hosted links)
       operationId: list_invoices
       parameters:
       - name: cursor
@@ -3545,7 +3659,7 @@ paths:
     get:
       tags:
       - billing
-      summary: One Stripe invoice
+      summary: One invoice
       operationId: get_invoice
       parameters:
       - name: invoice_id
@@ -3595,7 +3709,7 @@ paths:
     get:
       tags:
       - billing
-      summary: Stripe's receipt for a paid invoice
+      summary: The card receipt for a paid invoice
       operationId: get_invoice_receipt
       parameters:
       - name: invoice_id
@@ -3648,8 +3762,8 @@ paths:
       tags:
       - billing
       summary: Open a hosted Checkout for the Agent workspace subscription
-      description: Answers the address of Stripe's payment page for the plan. It is refused with 409 while the plan
-        is active or a Checkout of it is still open, so the plan is never paid twice.
+      description: Answers the address of the secure payment page for the plan. It is refused with 409 while the
+        plan is active or a Checkout of it is still open, so the plan is never paid twice.
       operationId: create_subscription_checkout
       responses:
         '201':
@@ -3675,10 +3789,10 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: 'The plan cannot be bought twice. error.code is conflict and error.details.reason says why.
-            "plan_active": the Agent workspace is active, here or at Stripe after a payment of a moment ago. "checkout_open":
-            a Checkout of the plan is still open, and error.details.url is its page, error.details.expires_at when
-            it closes. idempotency_key_conflict: the Idempotency-Key was used with a different request, or that
-            request is still being processed.'
+            "plan_active": the Agent workspace is active, here or at the card processor after a payment of a moment
+            ago. "checkout_open": a Checkout of the plan is still open, and error.details.url is its page, error.details.expires_at
+            when it closes. idempotency_key_conflict: the Idempotency-Key was used with a different request, or
+            that request is still being processed.'
           content:
             application/json:
               schema:
@@ -3746,7 +3860,7 @@ paths:
     post:
       tags:
       - billing
-      summary: Open the Stripe customer portal (cards, invoices, the subscription)
+      summary: Open the billing portal (cards, invoices, the subscription)
       operationId: create_portal_session
       responses:
         '201':
@@ -6526,6 +6640,292 @@ paths:
         agent_key_allowed: true
       description: 'No API key: the `exp` and `sig` query values come from the signed URL the API minted. The link
         lives ten minutes.'
+  /v1/projects:
+    get:
+      tags:
+      - projects
+      summary: List projects (a key bound to a project sees its own)
+      operationId: list_projects
+      parameters:
+      - name: include_archived
+        in: query
+        required: false
+        schema:
+          type: boolean
+          description: Also list archived projects.
+          default: false
+          title: Include Archived
+        description: Also list archived projects.
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '404':
+          description: Not an id of this organization, or it was deleted (not_found).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: account:read
+      x-llm:
+        scope: account:read
+        mutating: false
+        idempotency_key: false
+        agent_key_allowed: true
+    post:
+      tags:
+      - projects
+      summary: Create a project for one of your customers
+      operationId: create_project
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectCreate'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '404':
+          description: Not an id of this organization, or it was deleted (not_found).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 255
+        description: 'Replay the first successful response for the same request within 24 hours. Reusing the idempotency
+          header with a different request returns 409 idempotency_key_conflict. Responses include Idempotent-Replayed:
+          true on replay.'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: project:admin
+      x-llm:
+        scope: project:admin
+        mutating: true
+        idempotency_key: true
+        agent_key_allowed: false
+        hint: Needs project:admin, which only an owner holds. Never an agent key, never a key bound to a project.
+  /v1/projects/{project_id}:
+    get:
+      tags:
+      - projects
+      summary: Read a project
+      operationId: get_project
+      parameters:
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Project Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: account:read
+      x-llm:
+        scope: account:read
+        mutating: false
+        idempotency_key: false
+        agent_key_allowed: true
+    patch:
+      tags:
+      - projects
+      summary: Rename or archive a project
+      operationId: update_project
+      parameters:
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Project Id
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 255
+        description: 'Replay the first successful response for the same request within 24 hours. Reusing the idempotency
+          header with a different request returns 409 idempotency_key_conflict. Responses include Idempotent-Replayed:
+          true on replay.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectUpdate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'The project cannot be archived yet. error.code is conflict and error.details.reason says
+            why: "default_project" (the default project stays), "active_numbers" (release the project''s numbers
+            or move them to another project first) or "open_holds" (faxes of the project are still in flight).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: project:admin
+      x-llm:
+        scope: project:admin
+        mutating: true
+        idempotency_key: true
+        agent_key_allowed: false
+        hint: Needs project:admin, which only an owner holds. Never an agent key, never a key bound to a project.
+  /v1/projects/{project_id}/usage:
+    get:
+      tags:
+      - projects
+      summary: Faxes, pages and spend of one project per day or month
+      description: 'The usage of one project in the caller''s environment, from the same rollup as GET /v1/usage,
+        grouped by UTC day or month and by direction: jobs is the number of faxes sent (outbound) or received (inbound).'
+      operationId: get_project_usage
+      parameters:
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Project Id
+      - name: from
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: First UTC day, YYYY-MM-DD.
+          title: From
+        description: First UTC day, YYYY-MM-DD.
+      - name: to
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Last UTC day, YYYY-MM-DD, included.
+          title: To
+        description: Last UTC day, YYYY-MM-DD, included.
+      - name: interval
+        in: query
+        required: false
+        schema:
+          type: string
+          pattern: ^(day|month)$
+          description: day or month.
+          default: day
+          title: Interval
+        description: day or month.
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageReport'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: billing:read
+      x-llm:
+        scope: billing:read
+        mutating: false
+        idempotency_key: false
+        agent_key_allowed: true
   /v1/coverage:
     get:
       tags:
@@ -6592,6 +6992,7 @@ paths:
           enum:
           - local
           - toll_free
+          - national
           type: string
           default: local
           title: Type
@@ -6837,6 +7238,62 @@ paths:
         mutating: true
         idempotency_key: true
         agent_key_allowed: false
+  /v1/number-orders/{order_id}/cancellations:
+    post:
+      tags:
+      - numbers
+      summary: Cancel an order that waits for its documents
+      description: Cancels an order of a number in SE, GB or DE that waits for its documents. It must still be awaiting_documents
+        or in_review and not sent to the carrier. Its first-month hold is released and nothing is charged. Any other
+        order answers 409 conflict. An order left awaiting_documents for 30 days is canceled the same way.
+      operationId: cancel_number_order
+      parameters:
+      - name: order_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Order Id
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 255
+        description: 'Replay the first successful response for the same request within 24 hours. Reusing the idempotency
+          header with a different request returns 409 idempotency_key_conflict. Responses include Idempotent-Replayed:
+          true on replay.'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NumberOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: number:buy
+      x-llm:
+        scope: number:buy
+        mutating: true
+        idempotency_key: true
+        agent_key_allowed: false
+        hint: Only while the order waits for its documents. The first-month hold is released and nothing is charged.
   /v1/numbers:
     get:
       tags:
@@ -7351,6 +7808,376 @@ paths:
         mutating: true
         idempotency_key: true
         agent_key_allowed: false
+  /v1/number-requirements:
+    get:
+      tags:
+      - numbers
+      summary: What a number in a documents country asks for
+      operationId: get_number_requirements
+      parameters:
+      - name: country
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 2
+          maxLength: 2
+          title: Country
+      - name: type
+        in: query
+        required: false
+        schema:
+          enum:
+          - local
+          - national
+          type: string
+          default: local
+          title: Type
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '404':
+          description: Not an id of this organization, or it was deleted (not_found).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: number:read
+      x-llm:
+        scope: number:read
+        mutating: false
+        idempotency_key: false
+        agent_key_allowed: true
+        hint: Read this before an order of a number in SE, GB or DE. It names every field and document the holder
+          gives.
+  /v1/requirement-submissions:
+    post:
+      tags:
+      - numbers
+      summary: Start the holder's details for a number
+      operationId: create_requirement_submission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequirementSubmissionCreate'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementSubmission'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '404':
+          description: Not an id of this organization, or it was deleted (not_found).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 255
+        description: 'Replay the first successful response for the same request within 24 hours. Reusing the idempotency
+          header with a different request returns 409 idempotency_key_conflict. Responses include Idempotent-Replayed:
+          true on replay.'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: number:buy
+      x-llm:
+        scope: number:buy
+        mutating: true
+        idempotency_key: true
+        agent_key_allowed: false
+    get:
+      tags:
+      - numbers
+      summary: Your requirement submissions
+      operationId: list_requirement_submissions
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementSubmissionList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '404':
+          description: Not an id of this organization, or it was deleted (not_found).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: number:read
+      x-llm:
+        scope: number:read
+        mutating: false
+        idempotency_key: false
+        agent_key_allowed: true
+  /v1/requirement-submissions/{submission_id}:
+    get:
+      tags:
+      - numbers
+      summary: One requirement submission
+      operationId: get_requirement_submission
+      parameters:
+      - name: submission_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Submission Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementSubmission'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: number:read
+      x-llm:
+        scope: number:read
+        mutating: false
+        idempotency_key: false
+        agent_key_allowed: true
+    patch:
+      tags:
+      - numbers
+      summary: Fill in values of a draft or of a rejected submission
+      operationId: update_requirement_submission
+      parameters:
+      - name: submission_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Submission Id
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 255
+        description: 'Replay the first successful response for the same request within 24 hours. Reusing the idempotency
+          header with a different request returns 409 idempotency_key_conflict. Responses include Idempotent-Replayed:
+          true on replay.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequirementSubmissionUpdate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementSubmission'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: number:buy
+      x-llm:
+        scope: number:buy
+        mutating: true
+        idempotency_key: true
+        agent_key_allowed: false
+  /v1/requirement-submissions/{submission_id}/documents:
+    post:
+      tags:
+      - numbers
+      summary: Upload a document for a field of a draft
+      description: A PDF, JPEG or PNG of at most 10 MiB, as base64 in content_base64. A second upload for the same
+        field replaces the first. The file is stored encrypted and is never served back as a link.
+      operationId: upload_requirement_document
+      parameters:
+      - name: submission_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Submission Id
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 255
+        description: 'Replay the first successful response for the same request within 24 hours. Reusing the idempotency
+          header with a different request returns 409 idempotency_key_conflict. Responses include Idempotent-Replayed:
+          true on replay.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequirementDocumentCreate'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementSubmission'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: number:buy
+      x-llm:
+        scope: number:buy
+        mutating: true
+        idempotency_key: true
+        agent_key_allowed: false
+        hint: 'The file is base64 in content_base64: a PDF, JPEG or PNG of at most 10 MiB. It is stored encrypted
+          and never served back.'
+  /v1/requirement-submissions/{submission_id}/review-requests:
+    post:
+      tags:
+      - numbers
+      summary: Send a complete draft to the automated checks
+      description: Every field needs a value or a document. Our automated checks run at once and the result comes
+        as a number_documents.reviewed event and by mail. When every check passes, the carrier reviews it. An order
+        that names the submission moves from awaiting_documents to in_review.
+      operationId: submit_requirement_submission
+      parameters:
+      - name: submission_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Submission Id
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 255
+        description: 'Replay the first successful response for the same request within 24 hours. Reusing the idempotency
+          header with a different request returns 409 idempotency_key_conflict. Responses include Idempotent-Replayed:
+          true on replay.'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementSubmission'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      security:
+      - bearerAuth: []
+      - apiKeyHeader: []
+      x-required-scope: number:buy
+      x-llm:
+        scope: number:buy
+        mutating: true
+        idempotency_key: true
+        agent_key_allowed: false
+        hint: The automated checks run at once. The result comes as a number_documents.reviewed event and by mail.
   /v1/extractions:
     post:
       tags:
@@ -9316,6 +10143,11 @@ components:
           - type: string
           - type: 'null'
           title: Project Id
+        project_bound:
+          type: boolean
+          title: Project Bound
+          description: true when the agent and its keys act only inside project_id.
+          default: false
         policy_ids:
           items:
             type: string
@@ -9497,6 +10329,14 @@ components:
           - type: 'null'
           title: Contact Email
           description: Where decided approvals are mailed.
+        project_id:
+          anyOf:
+          - type: string
+            pattern: ^proj_[0-9a-f]{32}$
+          - type: 'null'
+          title: Project Id
+          description: Bind the agent, and every key it gets, to this project. Omit for an organization-wide agent.
+            A key bound to a project creates its agents in that project.
       additionalProperties: false
       type: object
       required:
@@ -9632,6 +10472,12 @@ components:
           - type: string
           - type: 'null'
           title: Project Id
+        project_bound:
+          type: boolean
+          title: Project Bound
+          description: true when the key acts only inside project_id. false is the organization-wide view, which
+            every key made before projects keeps.
+          default: false
         agent_id:
           anyOf:
           - type: string
@@ -9722,6 +10568,15 @@ components:
           description: 'This key is for a connected app such as the Gemini CLI extension: the auto-send setting
             binds it. Not available on an agent''s key.'
           default: false
+        project_id:
+          anyOf:
+          - type: string
+            pattern: ^proj_[0-9a-f]{32}$
+          - type: 'null'
+          title: Project Id
+          description: 'Bind the key to this project: it sees and creates only that project''s faxes, documents,
+            numbers, inbox and usage. Omit for an organization-wide key. A key bound to a project mints only keys
+            bound to the same project.'
       additionalProperties: false
       type: object
       required:
@@ -9761,6 +10616,12 @@ components:
           - type: string
           - type: 'null'
           title: Project Id
+        project_bound:
+          type: boolean
+          title: Project Bound
+          description: true when the key acts only inside project_id. false is the organization-wide view, which
+            every key made before projects keeps.
+          default: false
         agent_id:
           anyOf:
           - type: string
@@ -10038,6 +10899,8 @@ components:
         provider:
           type: string
           title: Provider
+          description: 'Who carried it: carrier for a live fax line, sandbox for a test key. It never names the
+            carrier.'
         provider_ref:
           anyOf:
           - type: string
@@ -10065,6 +10928,13 @@ components:
           - type: string
           - type: 'null'
           title: Error
+        transmitted_sha256:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Transmitted Sha256
+          description: SHA-256 of the file this attempt sent. Each attempt builds its own file with its own time
+            and sending number. Null on attempts made before 2026-11-27.
         started_at:
           type: string
           title: Started At
@@ -10143,7 +11013,8 @@ components:
       title: AutoSendSetting
       description: |-
         The organization's auto-send setting for one environment: Settings, Connected apps, "Let connected
-        apps send without asking". Stored as the managed policy ``policy_id`` (docs/APPROVALS.md).
+        apps send without asking". Stored as the managed policy ``policy_id``. The setting is described at
+        https://faxforagents.com/docs/chatgpt-send-within-limits/.
     AutoSendUpdate:
       properties:
         enabled:
@@ -10209,6 +11080,13 @@ components:
           - type: 'null'
           title: Setup Url
           description: Where to save the card while status is pending_setup.
+        action_required_session_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Action Required Session Id
+          description: An automatic top-up waiting for the cardholder to confirm it with their bank (3-D Secure).
+            While it waits, the card is not charged again.
         created_at:
           type: string
           title: Created At
@@ -10292,8 +11170,12 @@ components:
           type: string
           title: Currency
         available_micro:
-          type: integer
+          anyOf:
+          - type: integer
+          - type: 'null'
           title: Available Micro
+          description: What the caller may spend now. For scope organization the wallet. For scope project the least
+            that the project's budgets leave, or null when no budget is set on the project or its agent.
         held_micro:
           type: integer
           title: Held Micro
@@ -10309,6 +11191,31 @@ components:
           - type: 'null'
           title: Top Up Url
           description: The dashboard page where a person adds funds to the wallet. A key cannot top up.
+        scope:
+          type: string
+          enum:
+          - organization
+          - project
+          title: Scope
+          description: 'organization: the wallet itself. project: the view of a key bound to a project, which never
+            reads the wallet. available_micro is then what the project''s budgets leave, null without one. held_micro
+            and held_jobs count the project''s own faxes.'
+          default: organization
+        project_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Project Id
+          description: Set for scope project.
+        budgets:
+          anyOf:
+          - items:
+              additionalProperties: true
+              type: object
+            type: array
+          - type: 'null'
+          title: Budgets
+          description: 'Scope project only: the budgets of the project and of its agent, with what each has left.'
       additionalProperties: true
       type: object
       required:
@@ -10324,6 +11231,91 @@ components:
         held_micro: 0
         held_jobs: 0
         top_up_url: https://app.faxforagents.com/app/billing
+        scope: organization
+        project_id: null
+        budgets: null
+    BillingRate:
+      properties:
+        rate:
+          anyOf:
+          - $ref: '#/components/schemas/BillingRateTerms'
+          - type: 'null'
+          description: The organization's active agreement or coupon rate and its state, or null.
+      additionalProperties: true
+      type: object
+      required:
+      - rate
+      title: BillingRate
+    BillingRateTerms:
+      properties:
+        id:
+          type: string
+          title: Id
+        kind:
+          type: string
+          enum:
+          - agreement
+          - coupon
+          title: Kind
+          default: agreement
+        status:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status
+        excluded_destinations:
+          anyOf:
+          - items:
+              additionalProperties:
+                type: string
+              type: object
+            type: array
+          - type: 'null'
+          title: Excluded Destinations
+        send_discount_ppm:
+          type: integer
+          title: Send Discount Ppm
+          description: Off the price of a sent page, in parts per million.
+        receive_discount_ppm:
+          type: integer
+          title: Receive Discount Ppm
+          description: Off the price of a received page, in parts per million.
+        number_monthly_discount_ppm:
+          type: integer
+          title: Number Monthly Discount Ppm
+          description: Off the monthly price of a number, in parts per million.
+        effective_from:
+          type: string
+          title: Effective From
+        effective_until:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Effective Until
+        price_version:
+          type: string
+          title: Price Version
+        currency:
+          type: string
+          title: Currency
+        prices:
+          items:
+            $ref: '#/components/schemas/RatePrice'
+          type: array
+          title: Prices
+          description: The live prices of the domestic routes with the rate, beside the prices without it.
+      additionalProperties: true
+      type: object
+      required:
+      - id
+      - send_discount_ppm
+      - receive_discount_ppm
+      - number_monthly_discount_ppm
+      - effective_from
+      - price_version
+      - currency
+      - prices
+      title: BillingRateTerms
     BillingSettings:
       properties:
         org_id:
@@ -10558,6 +11550,8 @@ components:
         provider:
           type: string
           title: Provider
+          description: carrier when live keys reach a fax line, sandbox for a test key, none when this server has
+            no live carrier. It never names the carrier.
         send:
           type: boolean
           title: Send
@@ -10779,6 +11773,13 @@ components:
             type: string
           type: array
           title: Orderable Now
+        orderable_with_documents:
+          items:
+            type: string
+          type: array
+          title: Orderable With Documents
+          description: Countries where a number is ordered with the holder's details and documents. We check them
+            before the order goes to the carrier.
         outbound:
           additionalProperties: true
           type: object
@@ -11645,6 +12646,10 @@ components:
           additionalProperties: true
           type: object
           title: Models
+          description: The readers that ran. engine is live, sandbox for a test key, off when reading is switched
+            off, or null before a run. fast and strong are the words fast and strong, never a model's name. answered_by
+            says which reader's answer the output holds, or null. pages_fast and pages_strong count the pages each
+            one read.
         price_micro:
           type: integer
           title: Price Micro
@@ -11778,6 +12783,8 @@ components:
         model:
           type: string
           title: Model
+          description: 'Which reader''s text the page keeps: fast, or strong when the page went to the strong reader
+            and it did better. Never a model''s name.'
         escalated:
           type: boolean
           title: Escalated
@@ -11961,6 +12968,7 @@ components:
           - type: string
           - type: 'null'
           title: Transmitted Sha256
+          description: SHA-256 of the file the last attempt sent. Each attempt's own hash is on its attempt.
         quote_id:
           anyOf:
           - type: string
@@ -12000,6 +13008,8 @@ components:
         provider:
           type: string
           title: Provider
+          description: 'Who carried it: carrier for a live fax line, sandbox for a test key. It never names the
+            carrier.'
         provider_ref:
           anyOf:
           - type: string
@@ -12050,7 +13060,11 @@ components:
             type: object
           - type: 'null'
           title: Evidence
-          description: The carrier's evidence once delivered or partial; null before.
+          description: 'What the carrier reported once the fax was delivered or partly delivered. Null before. The
+            keys: provider, status, page_count, call_duration_secs, to, from, occurred_at, verified_at, event_id
+            and body_sha256 (the SHA-256 of the carrier''s signed report, which we keep). A test fax carries the
+            simulator''s own keys, such as pages_sent, pages_total, remote_station_id and completed_at. It never
+            names the carrier.'
         one_time_order_id:
           anyOf:
           - type: string
@@ -12207,6 +13221,14 @@ components:
           - type: string
           - type: 'null'
           title: Revoked At
+        revoke_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Revoke Reason
+          description: 'Why a revoked grant ended. superseded: the app connected again, and this was its least recently
+            used connection beyond five. expired: no token or code of it works any more. client: the app revoked
+            it. replay: a used refresh token came back. The others are user, admin, membership and member_removed.'
       additionalProperties: true
       type: object
       required:
@@ -12709,6 +13731,11 @@ components:
           title: Owned
           description: True when your organization already holds this number. An order of it is refused.
           default: false
+        documents_required:
+          type: boolean
+          title: Documents Required
+          description: True when an order of this number needs the holder's details and documents first.
+          default: false
       additionalProperties: true
       type: object
       required:
@@ -13199,6 +14226,9 @@ components:
         status:
           type: string
           title: Status
+          description: pending, active, failed or canceled. A number in SE, GB or DE also has awaiting_documents
+            (its requirement submission is a draft), in_review (we or the carrier check the documents) and rejected
+            (see error; the first-month hold is released).
         e164:
           anyOf:
           - type: string
@@ -13260,6 +14290,12 @@ components:
           - type: 'null'
           title: Dismissed At
           description: When a person put this failed order away. Null until then.
+        requirement_submission_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Requirement Submission Id
+          description: The holder's details the order waits on, for a number in SE, GB or DE.
       additionalProperties: true
       type: object
       required:
@@ -13286,12 +14322,30 @@ components:
           type: string
           title: E164
           description: A number from GET /v1/number-inventory, E.164.
+        number_type:
+          anyOf:
+          - type: string
+            enum:
+            - local
+            - toll_free
+            - national
+          - type: 'null'
+          title: Number Type
+          description: Optional. The server tells the type from the number itself. When it is given it must be that
+            type, or the order answers 422.
         label:
           anyOf:
           - type: string
             maxLength: 120
           - type: 'null'
           title: Label
+        requirement_submission_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Requirement Submission Id
+          description: 'Required for a number in SE, GB or DE: the holder''s details and documents (POST /v1/requirement-submissions).
+            The order waits as awaiting_documents or in_review until they are accepted.'
         project_id:
           anyOf:
           - type: string
@@ -14676,15 +15730,15 @@ components:
         url:
           type: string
           title: Url
-          description: Stripe's hosted receipt for the payment. It says what was paid and when.
+          description: The hosted card receipt for the payment. It says what was paid and when.
         pdf_url:
           anyOf:
           - type: string
           - type: 'null'
           title: Pdf Url
-          description: 'The same receipt as a PDF, where Stripe has one: the receipt of a paid invoice, which a
-            top-up paid in Checkout has. Null for a charge without an invoice, such as an automatic top-up: its
-            receipt is the page at url.'
+          description: 'The same receipt as a PDF, when there is one: the receipt of a paid invoice, which a top-up
+            paid in Checkout has. Null for a charge without an invoice, such as an automatic top-up: its receipt
+            is the page at url.'
         amount_micro:
           type: integer
           title: Amount Micro
@@ -14798,7 +15852,7 @@ components:
           additionalProperties: true
           type: object
           title: Rules
-          description: See the PolicyRules schema in docs/APPROVALS.md.
+          description: The rules of the policy. Each field is described at https://faxforagents.com/docs/policies/#the-rules.
         enabled:
           type: boolean
           title: Enabled
@@ -15373,6 +16427,96 @@ components:
       - url
       - expires_at
       title: PortalSession
+    Project:
+      properties:
+        id:
+          type: string
+          title: Id
+        name:
+          type: string
+          title: Name
+        is_default:
+          type: boolean
+          title: Is Default
+          description: The organization's own project, made with it. Never archived.
+        status:
+          type: string
+          title: Status
+          description: active or archived.
+        created_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Created By
+        created_at:
+          type: string
+          title: Created At
+        updated_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Updated At
+        archived_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Archived At
+      additionalProperties: true
+      type: object
+      required:
+      - id
+      - name
+      - is_default
+      - status
+      - created_by
+      - created_at
+      - updated_at
+      - archived_at
+      title: Project
+    ProjectCreate:
+      properties:
+        name:
+          type: string
+          maxLength: 120
+          minLength: 1
+          title: Name
+          description: Unique in the organization, archived projects included. Your customer's name or id.
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      title: ProjectCreate
+    ProjectList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/Project'
+          type: array
+          title: Items
+      additionalProperties: true
+      type: object
+      required:
+      - items
+      title: ProjectList
+    ProjectUpdate:
+      properties:
+        name:
+          anyOf:
+          - type: string
+            maxLength: 120
+            minLength: 1
+          - type: 'null'
+          title: Name
+        archived:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Archived
+          description: 'true archives the project for good: its bound keys are revoked and its agents disabled.
+            Refused while it holds numbers or has faxes in flight. false is refused once archived.'
+      additionalProperties: false
+      type: object
+      title: ProjectUpdate
     Quote:
       properties:
         id:
@@ -15618,6 +16762,48 @@ components:
       examples:
       - document_id: doc_01a1dba3f82e734db276332829bc4f2f
         to: '+15550000001'
+    RatePrice:
+      properties:
+        route:
+          type: string
+          title: Route
+        label:
+          type: string
+          title: Label
+        send_per_page_micro:
+          type: integer
+          title: Send Per Page Micro
+        list_send_per_page_micro:
+          type: integer
+          title: List Send Per Page Micro
+        receive_per_page_micro:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Receive Per Page Micro
+        list_receive_per_page_micro:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: List Receive Per Page Micro
+        number_monthly_micro:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Number Monthly Micro
+        list_number_monthly_micro:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: List Number Monthly Micro
+      additionalProperties: true
+      type: object
+      required:
+      - route
+      - label
+      - send_per_page_micro
+      - list_send_per_page_micro
+      title: RatePrice
     Receipt:
       properties:
         fax_job_id:
@@ -15653,6 +16839,7 @@ components:
           - type: string
           - type: 'null'
           title: Transmitted Sha256
+          description: SHA-256 of the file the last attempt sent. Each attempt's own hash is on its attempt.
         billable_pages:
           type: integer
           title: Billable Pages
@@ -15676,6 +16863,8 @@ components:
         provider:
           type: string
           title: Provider
+          description: 'Who carried it: carrier for a live fax line, sandbox for a test key. It never names the
+            carrier.'
         provider_ref:
           anyOf:
           - type: string
@@ -15844,6 +17033,251 @@ components:
       - kind
       - message
       title: Requested
+    Requirement:
+      properties:
+        id:
+          type: string
+          title: Id
+          description: The carrier's id of the field. Values and documents are keyed by it.
+        name:
+          type: string
+          title: Name
+        field_type:
+          type: string
+          title: Field Type
+          description: 'textual or datetime: a string value. address: an object value. document: an upload.'
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+        example:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Example
+      additionalProperties: true
+      type: object
+      required:
+      - id
+      - name
+      - field_type
+      title: Requirement
+    RequirementDocumentCreate:
+      properties:
+        requirement_id:
+          type: string
+          maxLength: 200
+          title: Requirement Id
+          description: The id of a document field of the submission.
+        filename:
+          anyOf:
+          - type: string
+            maxLength: 200
+          - type: 'null'
+          title: Filename
+          description: The file's name, for you.
+        content_base64:
+          type: string
+          maxLength: 14680068
+          minLength: 4
+          title: Content Base64
+          description: The PDF, JPEG or PNG, base64, at most 10 MiB.
+      additionalProperties: false
+      type: object
+      required:
+      - requirement_id
+      - content_base64
+      title: RequirementDocumentCreate
+    RequirementList:
+      properties:
+        country:
+          type: string
+          title: Country
+        number_type:
+          type: string
+          title: Number Type
+        items:
+          items:
+            $ref: '#/components/schemas/Requirement'
+          type: array
+          title: Items
+        note:
+          type: string
+          title: Note
+      additionalProperties: true
+      type: object
+      required:
+      - country
+      - number_type
+      - items
+      - note
+      title: RequirementList
+    RequirementSubmission:
+      properties:
+        id:
+          type: string
+          title: Id
+        environment:
+          type: string
+          enum:
+          - live
+          - test
+          title: Environment
+        country:
+          type: string
+          title: Country
+        number_type:
+          type: string
+          title: Number Type
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Label
+        status:
+          type: string
+          title: Status
+          description: 'draft: you fill it. submitted: our automated checks run. carrier_review: every check passed
+            and the carrier reviews it. approved: the carrier accepted it. rejected: see checks and review_reason,
+            fix the fields and submit again.'
+        requirements:
+          items:
+            $ref: '#/components/schemas/SubmissionRequirement'
+          type: array
+          title: Requirements
+        values:
+          additionalProperties: true
+          type: object
+          title: Values
+          description: The textual and address values, keyed by requirement id.
+        documents:
+          items:
+            $ref: '#/components/schemas/SubmissionDocument'
+          type: array
+          title: Documents
+        complete:
+          type: boolean
+          title: Complete
+          description: True when every field has a value or a document.
+        review_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Review Reason
+        rejected_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Rejected By
+          description: checks (our automated checks) or carrier, once rejected.
+        submitted_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Submitted At
+        checks:
+          items:
+            $ref: '#/components/schemas/SubmissionCheck'
+          type: array
+          title: Checks
+          description: The automated checks of the last submit, each with its field and, when it failed, the reason.
+            Fix the fields named and submit again.
+        checked_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Checked At
+        delete_after:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Delete After
+          description: When these records are deleted. Null while a number ordered with them is held or an order
+            waits on them. After the last such number is released they are kept two more years.
+        created_at:
+          type: string
+          title: Created At
+        updated_at:
+          type: string
+          title: Updated At
+      additionalProperties: true
+      type: object
+      required:
+      - id
+      - environment
+      - country
+      - number_type
+      - label
+      - status
+      - requirements
+      - values
+      - documents
+      - complete
+      - review_reason
+      - submitted_at
+      - delete_after
+      - created_at
+      - updated_at
+      title: RequirementSubmission
+    RequirementSubmissionCreate:
+      properties:
+        country:
+          type: string
+          maxLength: 2
+          minLength: 2
+          title: Country
+          description: SE, GB or DE.
+        number_type:
+          type: string
+          enum:
+          - local
+          - national
+          title: Number Type
+          description: The type of the numbers it is for.
+        label:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+          title: Label
+          description: A name for you to find it by.
+      additionalProperties: false
+      type: object
+      required:
+      - country
+      - number_type
+      title: RequirementSubmissionCreate
+    RequirementSubmissionList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/RequirementSubmission'
+          type: array
+          title: Items
+      additionalProperties: true
+      type: object
+      required:
+      - items
+      title: RequirementSubmissionList
+    RequirementSubmissionUpdate:
+      properties:
+        values:
+          additionalProperties: true
+          type: object
+          title: Values
+          description: 'By requirement id: a string for a textual or datetime field, null to clear one. An address
+            is an object: street_address, extended_address, locality, administrative_area, postal_code and country_code,
+            with business_name or first_name and last_name.'
+        label:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+          title: Label
+      additionalProperties: false
+      type: object
+      title: RequirementSubmissionUpdate
     SandboxFixture:
       properties:
         id:
@@ -16088,6 +17522,8 @@ components:
         provider:
           type: string
           title: Provider
+          description: carrier when live keys reach a fax line, sandbox for a test key, none when this server has
+            no live carrier. It never names the carrier.
         database:
           type: boolean
           title: Database
@@ -16210,6 +17646,102 @@ components:
       - items
       title: StatementPage
       description: A page of the wallet statement, newest line first.
+    SubmissionCheck:
+      properties:
+        check:
+          type: string
+          title: Check
+          description: completeness, file or consistency.
+        passed:
+          type: boolean
+          title: Passed
+        requirement_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Requirement Id
+        reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reason
+      additionalProperties: true
+      type: object
+      required:
+      - check
+      - passed
+      title: SubmissionCheck
+    SubmissionDocument:
+      properties:
+        id:
+          type: string
+          title: Id
+        requirement_id:
+          type: string
+          title: Requirement Id
+        filename:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Filename
+        content_type:
+          type: string
+          title: Content Type
+        size_bytes:
+          type: integer
+          title: Size Bytes
+        sha256:
+          type: string
+          title: Sha256
+        created_at:
+          type: string
+          title: Created At
+      additionalProperties: true
+      type: object
+      required:
+      - id
+      - requirement_id
+      - filename
+      - content_type
+      - size_bytes
+      - sha256
+      - created_at
+      title: SubmissionDocument
+    SubmissionRequirement:
+      properties:
+        id:
+          type: string
+          title: Id
+          description: The carrier's id of the field. Values and documents are keyed by it.
+        name:
+          type: string
+          title: Name
+        field_type:
+          type: string
+          title: Field Type
+          description: 'textual or datetime: a string value. address: an object value. document: an upload.'
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+        example:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Example
+        provided:
+          type: boolean
+          title: Provided
+          description: True once this field has a value or a document.
+      additionalProperties: true
+      type: object
+      required:
+      - id
+      - name
+      - field_type
+      - provided
+      title: SubmissionRequirement
     Subscription:
       properties:
         id:
@@ -16237,8 +17769,8 @@ components:
           - type: string
           - type: 'null'
           title: Cancel At
-          description: When Stripe is set to end the subscription. A cancel in the billing portal sets it to the
-            end of the period and leaves cancel_at_period_end false.
+          description: When the subscription is set to end. A cancel in the billing portal sets it to the end of
+            the period and leaves cancel_at_period_end false.
         ends_at:
           anyOf:
           - type: string
@@ -16358,6 +17890,24 @@ components:
       additionalProperties: false
       type: object
       title: SummaryCreate
+    TopupAuthentication:
+      properties:
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Url
+          description: 'The secure payment page where the cardholder confirms the payment with their bank. Send
+            the person there, and that page brings them back to the top-up''s page. Null when nothing is left to
+            confirm: the payment went through, or is being processed.'
+        topup_session:
+          $ref: '#/components/schemas/TopupSession'
+      additionalProperties: true
+      type: object
+      required:
+      - url
+      - topup_session
+      title: TopupAuthentication
     TopupCreate:
       properties:
         amount_usd:
@@ -16399,11 +17949,15 @@ components:
           type: string
           enum:
           - open
+          - action_required
           - completed
           - expired
           - canceled
           - failed
           title: Status
+          description: 'action_required: an automatic top-up the card''s bank wants the cardholder to confirm (3-D
+            Secure). Nothing was charged yet. POST /v1/topup-sessions/{id}/authenticate opens the secure payment
+            page for it, and the wallet is credited once the bank confirms.'
         url:
           anyOf:
           - type: string
@@ -16443,6 +17997,12 @@ components:
           - type: string
           - type: 'null'
           title: Completed At
+        action_required_at:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Action Required At
+          description: When the card's bank asked for confirmation of an automatic top-up.
         checkout_status:
           anyOf:
           - type: string
@@ -16453,12 +18013,12 @@ components:
             - expired
           - type: 'null'
           title: Checkout Status
-          description: 'Stripe''s own state of the hosted Checkout, read from Stripe when a read of an open top-up
-            asks with check_checkout=true. complete: the payment was made at Stripe, and the wallet is credited
-            when Stripe''s event arrives, usually within seconds. processing: the person finished at Stripe with
-            a payment method that confirms later, such as a bank debit, which can take days. Null when not asked,
-            when the top-up is not open (Stripe is asked about an open top-up only), or when Stripe could not be
-            read.'
+          description: 'The hosted Checkout''s own state, read from the card processor when a read of an open top-up
+            asks with check_checkout=true. complete: the payment was made on the payment page, and the wallet is
+            credited when the card processor''s event arrives, usually within seconds. processing: the person finished
+            on the payment page with a payment method that confirms later, such as a bank debit, which can take
+            days. Null when not asked, when the top-up is not open, or when the card processor could not be read.
+            Only an open top-up is asked about.'
       additionalProperties: true
       type: object
       required:
@@ -16694,6 +18254,12 @@ components:
           - type: string
           - type: 'null'
           title: Day
+        month:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Month
+          description: YYYY-MM, with group_by month.
         direction:
           anyOf:
           - type: string
@@ -16714,6 +18280,12 @@ components:
           - type: string
           - type: 'null'
           title: Project Id
+        agent_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Agent Id
+          description: 'With group_by agent: the agent that sent the faxes, null for other keys.'
         pages:
           type: integer
           title: Pages
@@ -16781,6 +18353,12 @@ components:
         url:
           type: string
           title: Url
+        project_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Project Id
+          description: The project whose events it receives. Null for every event.
         description:
           anyOf:
           - type: string
@@ -16826,6 +18404,7 @@ components:
       examples:
       - id: wh_01a1dba3fb7f70a2b6be610f4ee731d5
         url: https://example.com/hooks/fax
+        project_id: null
         description: null
         event_types:
         - fax.delivered
@@ -16855,6 +18434,14 @@ components:
           - type: 'null'
           title: Event Types
           description: 'Empty or omitted: every event type.'
+        project_id:
+          anyOf:
+          - type: string
+            pattern: ^proj_[0-9a-f]{32}$
+          - type: 'null'
+          title: Project Id
+          description: Send this webhook only the events of this project. Omit for every event of the organization.
+            A key bound to a project always creates its webhooks in that project.
       additionalProperties: false
       type: object
       required:
@@ -16917,6 +18504,12 @@ components:
         url:
           type: string
           title: Url
+        project_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Project Id
+          description: The project whose events it receives. Null for every event.
         description:
           anyOf:
           - type: string
@@ -16967,6 +18560,7 @@ components:
       examples:
       - id: wh_01a1dba3fb7f70a2b6be610f4ee731d5
         url: https://example.com/hooks/fax
+        project_id: null
         description: null
         event_types:
         - fax.delivered
@@ -17093,15 +18687,22 @@ components:
               type: object
               additionalProperties: true
               required:
-              - available_micro
               - needed_micro
               properties:
                 available_micro:
                   type: integer
-                  description: What the wallet holds that is not on hold.
+                  description: What the wallet holds that is not on hold. Left out for a key bound to a project,
+                    which never reads the wallet.
                 needed_micro:
                   type: integer
                   description: What this fax holds.
+                environment:
+                  type: string
+                  enum:
+                  - live
+                  - test
+                  description: The environment of the key that asked. Test credit cannot be bought, so top_up_url
+                    is for a person only on a live refusal.
                 top_up_url:
                   type: string
                   description: The dashboard page where a person adds funds to the wallet. A key cannot top up.

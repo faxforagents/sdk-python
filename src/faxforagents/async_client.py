@@ -28,7 +28,13 @@ import httpx
 
 from faxforagents import models as m
 from faxforagents._http import AsyncHttp, Settings, apaginate
-from faxforagents.client import form_fields, guess_content_type, one_time_file, token_header
+from faxforagents.client import (
+    form_fields,
+    guess_content_type,
+    one_time_file,
+    requirement_file,
+    token_header,
+)
 from faxforagents.errors import ConflictError
 
 TERMINAL_STATES = frozenset({"delivered", "partial", "failed", "unknown"})
@@ -57,12 +63,16 @@ class Identity(_Resource):
         expires_in_days: int | None = None,
         connected_app: bool | None = None,
         idempotency_key: str | None = None,
+        project_id: str | None = None,
     ) -> m.ApiKeyWithSecret:
         """Create a key. The secret is in the answer once. Scope: key:admin.
 
         ``connected_app=True`` marks the key as one a connected app uses over stdio, such as the Gemini CLI
         extension: the organization's auto-send setting binds it like an OAuth connection. The answer and
-        ``list_api_keys`` carry the flag. Needs API 1.12.0; older servers refuse the field."""
+        ``list_api_keys`` carry the flag. Needs API 1.12.0; older servers refuse the field.
+
+        ``project_id`` binds the key to one project. It then sees and creates only that project's faxes,
+        documents, numbers, inbox and usage, and the answer reads ``project_bound`` true. Needs API 1.22.0."""
         body: dict[str, Any] = {
             "label": label,
             "environment": environment,
@@ -71,6 +81,8 @@ class Identity(_Resource):
         }
         if connected_app is not None:
             body["connected_app"] = connected_app
+        if project_id is not None:
+            body["project_id"] = project_id
         return await self._h.request(
             "POST", "/v1/api-keys", model=m.ApiKeyWithSecret, json=body, idempotency_key=idempotency_key
         )
@@ -410,9 +422,18 @@ class Webhooks(_Resource):
         description: str | None = None,
         event_types: Sequence[str] | None = None,
         idempotency_key: str | None = None,
+        project_id: str | None = None,
     ) -> m.WebhookWithSecret:
-        """Register a destination. The secret is in the answer once. Scope: webhook:admin."""
-        body = {"url": url, "description": description, "event_types": event_types}
+        """Register a destination. The secret is in the answer once. Scope: webhook:admin.
+
+        ``project_id`` sends it only the events of that project. Without it the webhook gets every event of
+        the organization. Needs API 1.22.0."""
+        body = {
+            "url": url,
+            "description": description,
+            "event_types": event_types,
+            "project_id": project_id,
+        }
         return await self._h.request(
             "POST", "/v1/webhooks", model=m.WebhookWithSecret, json=body, idempotency_key=idempotency_key
         )
@@ -499,7 +520,11 @@ class Events(_Resource):
 
 class Billing(_Resource):
     async def balance(self) -> m.Balance:
-        """Available and held balance of this key's environment. Scope: billing:read."""
+        """Available and held balance of this key's environment. Scope: billing:read.
+
+        ``scope`` is ``organization`` for the wallet itself. An API key bound to a project reads ``project``:
+        it never reads the wallet, ``available_micro`` is what the project's budgets leave and ``None``
+        without one, and ``budgets`` lists them. Servers send ``scope`` since API 1.22.0."""
         return await self._h.request("GET", "/v1/balance", model=m.Balance)
 
     async def list_ledger(self, *, cursor: str | None = None, limit: int | None = None) -> m.LedgerPage:
@@ -630,6 +655,22 @@ class Billing(_Resource):
             idempotency_key=idempotency_key,
         )
 
+    async def authenticate_topup_session(
+        self, topup_session_id: str, *, idempotency_key: str | None = None
+    ) -> m.TopupAuthentication:
+        """The page where the cardholder confirms an automatic top-up with their bank (3-D Secure).
+        Scope: billing:write, never an agent key.
+
+        For a top-up whose ``status`` is ``action_required``. Send a person to ``url`` in a browser: only
+        the cardholder can confirm. The wallet is credited once the bank confirms. ``url`` is ``None`` when
+        nothing is left to confirm. Any other top-up raises ``ConflictError``. Needs API 1.21.17."""
+        return await self._h.request(
+            "POST",
+            f"/v1/topup-sessions/{topup_session_id}/authenticate",
+            model=m.TopupAuthentication,
+            idempotency_key=idempotency_key,
+        )
+
     async def get_topup_receipt(self, topup_session_id: str) -> m.PaymentReceipt:
         """The payment receipt of a paid top-up, an automatic one included. ``url`` is the hosted
         receipt. ``pdf_url`` is ``None`` for an automatic top-up, which has no invoice and no PDF.
@@ -691,9 +732,20 @@ class Billing(_Resource):
         to: str | None = None,
         group_by: str | None = None,
         project_id: str | None = None,
+        agent_id: str | None = None,
     ) -> m.UsageReport:
-        """Usage rollups by day, direction, destination and project. Scope: billing:read."""
-        params = {"from": from_, "to": to, "group_by": group_by, "project_id": project_id}
+        """Usage rollups by day or month, direction, destination, project and agent. Scope: billing:read.
+
+        ``group_by`` is a comma-separated subset of ``day``, ``month``, ``direction``, ``route``,
+        ``project`` and ``agent``. ``agent_id`` keeps the faxes that agent sent. Grouping or filtering by
+        agent counts sent faxes only. ``month`` and ``agent`` need API 1.22.0."""
+        params = {
+            "from": from_,
+            "to": to,
+            "group_by": group_by,
+            "project_id": project_id,
+            "agent_id": agent_id,
+        }
         return await self._h.request("GET", "/v1/usage", model=m.UsageReport, params=params)
 
     async def create_usage_export(
@@ -727,6 +779,11 @@ class Billing(_Resource):
         """The payment receipt of a paid invoice. ``url`` is the hosted receipt. ``ConflictError``
         while the invoice is not paid. Scope: billing:read."""
         return await self._h.request("GET", f"/v1/invoices/{invoice_id}/receipt", model=m.PaymentReceipt)
+
+    async def get_rate(self) -> m.BillingRate:
+        """The organization's agreement or coupon rate, with the live prices it gives. ``rate`` is ``None``
+        without one. Scope: billing:read. Needs API 1.22.0."""
+        return await self._h.request("GET", "/v1/billing-rate", model=m.BillingRate)
 
     async def create_subscription_checkout(
         self, *, idempotency_key: str | None = None
@@ -1144,7 +1201,10 @@ class Numbers(_Resource):
         number_type: str | None = None,
         limit: int | None = None,
     ) -> m.Inventory:
-        """Fax-capable numbers for sale. Scope: number:read."""
+        """Fax-capable numbers for sale. Scope: number:read.
+
+        ``number_type`` is ``local``, ``toll_free`` or ``national``. A number whose ``documents_required`` is
+        true is ordered with a requirement submission (``create_requirement_submission``)."""
         params = {"country": country, "locality": locality, "type": number_type, "limit": limit}
         return await self._h.request("GET", "/v1/number-inventory", model=m.Inventory, params=params)
 
@@ -1156,11 +1216,22 @@ class Numbers(_Resource):
         project_id: str | None = None,
         inbound_webhook_id: str | None = None,
         idempotency_key: str | None = None,
+        requirement_submission_id: str | None = None,
+        number_type: str | None = None,
     ) -> m.NumberOrder:
         """Buy a number from the inventory. The first month is held now and charged on activation.
-        Scope: number:buy, never an agent key."""
+        Scope: number:buy, never an agent key.
+
+        A number in SE, GB or DE needs ``requirement_submission_id``, the holder's details and documents.
+        The order then waits as ``awaiting_documents`` or ``in_review`` until they are accepted.
+        ``number_type`` is optional: when given it must be the type of the number. Both need API 1.22.0."""
         body = m.NumberOrderCreate(
-            e164=e164, label=label, project_id=project_id, inbound_webhook_id=inbound_webhook_id
+            e164=e164,
+            label=label,
+            project_id=project_id,
+            inbound_webhook_id=inbound_webhook_id,
+            requirement_submission_id=requirement_submission_id,
+            number_type=number_type,  # type: ignore[arg-type]
         )
         return await self._h.request(
             "POST", "/v1/number-orders", model=m.NumberOrder, json=body, idempotency_key=idempotency_key
@@ -1176,6 +1247,17 @@ class Numbers(_Resource):
         return await self._h.request(
             "POST",
             f"/v1/number-orders/{order_id}/dismissals",
+            model=m.NumberOrder,
+            idempotency_key=idempotency_key,
+        )
+
+    async def cancel_order(self, order_id: str, *, idempotency_key: str | None = None) -> m.NumberOrder:
+        """Cancel an order that waits for its documents (``awaiting_documents`` or ``in_review``). Its
+        first-month hold is released and nothing is charged. Any other order raises ``ConflictError``.
+        Scope: number:buy, never an agent key. Needs API 1.22.0."""
+        return await self._h.request(
+            "POST",
+            f"/v1/number-orders/{order_id}/cancellations",
             model=m.NumberOrder,
             idempotency_key=idempotency_key,
         )
@@ -1262,6 +1344,158 @@ class Numbers(_Resource):
             model=m.SenderVerification,
             json={"from": from_},
             idempotency_key=idempotency_key,
+        )
+
+    async def requirements(self, country: str, *, number_type: str | None = None) -> m.RequirementList:
+        """What a number in a documents country asks for: every field and document the holder gives.
+        ``country`` is SE, GB or DE. ``number_type`` is ``local`` (the default) or ``national``.
+        Scope: number:read. Needs API 1.22.0."""
+        params = {"country": country, "type": number_type}
+        return await self._h.request("GET", "/v1/number-requirements", model=m.RequirementList, params=params)
+
+    async def list_requirement_submissions(self) -> m.RequirementSubmissionList:
+        """Your requirement submissions. Scope: number:read. Needs API 1.22.0."""
+        return await self._h.request("GET", "/v1/requirement-submissions", model=m.RequirementSubmissionList)
+
+    async def create_requirement_submission(
+        self,
+        *,
+        country: str,
+        number_type: str,
+        label: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> m.RequirementSubmission:
+        """Start the holder's details for a number in SE, GB or DE, as a draft. ``number_type`` is
+        ``local`` or ``national``. Scope: number:buy, never an agent key. Needs API 1.22.0."""
+        body = m.RequirementSubmissionCreate(
+            country=country,
+            number_type=number_type,  # type: ignore[arg-type]
+            label=label,
+        )
+        return await self._h.request(
+            "POST",
+            "/v1/requirement-submissions",
+            model=m.RequirementSubmission,
+            json=body,
+            idempotency_key=idempotency_key,
+        )
+
+    async def get_requirement_submission(self, submission_id: str) -> m.RequirementSubmission:
+        """One requirement submission, with its fields, documents and checks. Scope: number:read."""
+        return await self._h.request(
+            "GET", f"/v1/requirement-submissions/{submission_id}", model=m.RequirementSubmission
+        )
+
+    async def update_requirement_submission(
+        self,
+        submission_id: str,
+        *,
+        values: dict[str, Any] | None = None,
+        label: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> m.RequirementSubmission:
+        """Fill in values of a draft or of a rejected submission, keyed by requirement id. A string for a
+        textual or datetime field, ``None`` to clear one, an object for an address.
+        Scope: number:buy, never an agent key."""
+        body = m.RequirementSubmissionUpdate(values=values, label=label)
+        return await self._h.request(
+            "PATCH",
+            f"/v1/requirement-submissions/{submission_id}",
+            model=m.RequirementSubmission,
+            json=body,
+            idempotency_key=idempotency_key,
+        )
+
+    async def upload_requirement_document(
+        self,
+        submission_id: str,
+        *,
+        requirement_id: str,
+        file: bytes | str | Path,
+        filename: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> m.RequirementSubmission:
+        """Upload a document for a field of a draft: a PDF, JPEG or PNG of at most 10 MiB, as bytes or a
+        path. The client sends it base64. A second upload for the same field replaces the first. The file is
+        stored encrypted and never served back. Scope: number:buy, never an agent key."""
+        name, content = requirement_file(file, filename)
+        body = m.RequirementDocumentCreate(
+            requirement_id=requirement_id, filename=name, content_base64=content
+        )
+        return await self._h.request(
+            "POST",
+            f"/v1/requirement-submissions/{submission_id}/documents",
+            model=m.RequirementSubmission,
+            json=body,
+            idempotency_key=idempotency_key,
+        )
+
+    async def submit_requirement_submission(
+        self, submission_id: str, *, idempotency_key: str | None = None
+    ) -> m.RequirementSubmission:
+        """Send a complete draft to the automated checks. They run at once, and the result comes as a
+        ``number_documents.reviewed`` event and by mail. When every check passes, the carrier reviews it.
+        Scope: number:buy, never an agent key."""
+        return await self._h.request(
+            "POST",
+            f"/v1/requirement-submissions/{submission_id}/review-requests",
+            model=m.RequirementSubmission,
+            idempotency_key=idempotency_key,
+        )
+
+
+class Projects(_Resource):
+    """A project per customer inside one organization, with its own keys, webhooks, budgets and usage.
+    Needs API 1.22.0."""
+
+    async def list(self, *, include_archived: bool | None = None) -> m.ProjectList:
+        """The projects of the organization. An API key bound to a project sees its own.
+        ``include_archived=True`` adds the archived ones. Scope: account:read."""
+        params = {"include_archived": include_archived}
+        return await self._h.request("GET", "/v1/projects", model=m.ProjectList, params=params)
+
+    async def create(self, name: str, *, idempotency_key: str | None = None) -> m.Project:
+        """Create a project for one of your customers. ``name`` is unique in the organization.
+        Scope: project:admin, which only an owner holds. Never an agent key, never a key bound to a
+        project."""
+        body = m.ProjectCreate(name=name)
+        return await self._h.request(
+            "POST", "/v1/projects", model=m.Project, json=body, idempotency_key=idempotency_key
+        )
+
+    async def get(self, project_id: str) -> m.Project:
+        """Read a project. Scope: account:read."""
+        return await self._h.request("GET", f"/v1/projects/{project_id}", model=m.Project)
+
+    async def update(
+        self,
+        project_id: str,
+        *,
+        name: str | None = None,
+        archived: bool | None = None,
+        idempotency_key: str | None = None,
+    ) -> m.Project:
+        """Rename a project, or archive it for good with ``archived=True``. Archiving revokes its bound
+        keys and disables its agents. It raises ``ConflictError`` while the project holds numbers or has
+        faxes in flight, and for the default project. ``reason`` says which. Scope: project:admin."""
+        body = m.ProjectUpdate(name=name, archived=archived)
+        return await self._h.request(
+            "PATCH", f"/v1/projects/{project_id}", model=m.Project, json=body, idempotency_key=idempotency_key
+        )
+
+    async def usage(
+        self,
+        project_id: str,
+        *,
+        from_: str | None = None,
+        to: str | None = None,
+        interval: str | None = None,
+    ) -> m.UsageReport:
+        """Faxes, pages and spend of one project per UTC day or month. ``from_`` and ``to`` are UTC days,
+        both included. ``interval`` is ``day`` (the default) or ``month``. Scope: billing:read."""
+        params = {"from": from_, "to": to, "interval": interval}
+        return await self._h.request(
+            "GET", f"/v1/projects/{project_id}/usage", model=m.UsageReport, params=params
         )
 
 
@@ -1988,6 +2222,7 @@ class AsyncClient:
         self.agents = Agents(self._h)
         self.inbox = Inbox(self._h)
         self.numbers = Numbers(self._h)
+        self.projects = Projects(self._h)
         self.extractions = Extractions(self._h)
         self.organizations = Organizations(self._h)
         self.members = Members(self._h)

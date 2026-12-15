@@ -365,6 +365,7 @@
       "created_at": "2026-11-02T00:00:00Z",
       "expires_at": null,
       "completed_at": "2026-11-02T00:00:00Z",
+      "action_required_at": null,
       "checkout_status": null
     }
   },
@@ -411,6 +412,135 @@
         "environment": "test"
       },
       "executed": false
+    }
+  },
+  {
+    "model": "Balance",
+    "route": "GET /v1/balance",
+    "body": {
+      "environment": "live",
+      "currency": "USD",
+      "available_micro": null,
+      "held_micro": 39000,
+      "held_jobs": 1,
+      "top_up_url": null,
+      "scope": "project",
+      "project_id": "proj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "budgets": []
+    }
+  },
+  {
+    "model": "Project",
+    "route": "GET /v1/projects/{project_id}",
+    "body": {
+      "id": "proj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Clinic North",
+      "is_default": false,
+      "status": "active",
+      "created_by": "user:usr_1",
+      "created_at": "2026-11-28T09:00:00Z",
+      "updated_at": "2026-11-28T09:00:00Z",
+      "archived_at": null
+    }
+  },
+  {
+    "model": "RequirementList",
+    "route": "GET /v1/number-requirements",
+    "body": {
+      "country": "SE",
+      "number_type": "local",
+      "items": [
+        {
+          "id": "sandbox-se-local-name",
+          "name": "Company or person name",
+          "field_type": "textual",
+          "description": "The legal name of whoever will hold the number.",
+          "example": "Acme Records AB"
+        },
+        {
+          "id": "sandbox-se-local-id",
+          "name": "Passport or ID",
+          "field_type": "document",
+          "description": "A copy of an identity document, PDF or image.",
+          "example": null
+        }
+      ],
+      "note": "Test list: made-up fields of the same shape."
+    }
+  },
+  {
+    "model": "RequirementSubmission",
+    "route": "GET /v1/requirement-submissions/{submission_id}",
+    "body": {
+      "id": "nrs_1",
+      "environment": "test",
+      "country": "SE",
+      "number_type": "local",
+      "label": "Stockholm office",
+      "status": "draft",
+      "requirements": [
+        {
+          "id": "sandbox-se-local-name",
+          "name": "Company or person name",
+          "field_type": "textual",
+          "description": "The legal name of whoever will hold the number.",
+          "example": "Acme Records AB",
+          "provided": true
+        },
+        {
+          "id": "sandbox-se-local-id",
+          "name": "Passport or ID",
+          "field_type": "document",
+          "description": "A copy of an identity document, PDF or image.",
+          "example": null,
+          "provided": false
+        }
+      ],
+      "values": {
+        "sandbox-se-local-name": "Acme Records AB"
+      },
+      "documents": [],
+      "complete": false,
+      "review_reason": null,
+      "rejected_by": null,
+      "checks": [],
+      "checked_at": null,
+      "submitted_at": null,
+      "delete_after": null,
+      "created_at": "2026-11-28T09:00:00Z",
+      "updated_at": "2026-11-28T09:00:00Z"
+    }
+  },
+  {
+    "model": "BillingRate",
+    "route": "GET /v1/billing-rate",
+    "body": {
+      "rate": null
+    }
+  },
+  {
+    "model": "TopupAuthentication",
+    "route": "POST /v1/topup-sessions/{topup_session_id}/authenticate",
+    "body": {
+      "url": "https://bank.example.test/3ds/1",
+      "topup_session": {
+        "id": "top_3",
+        "environment": "live",
+        "kind": "auto",
+        "amount_micro": 10000000,
+        "currency": "USD",
+        "status": "action_required",
+        "url": null,
+        "stripe_session_id": null,
+        "stripe_payment_intent_id": "pi_fixture",
+        "auto_topup_id": "atu_1",
+        "error": null,
+        "created_at": "2026-11-23T08:00:00Z",
+        "expires_at": null,
+        "completed_at": null,
+        "action_required_at": "2026-11-23T08:00:00Z",
+        "checkout_status": null
+      }
     }
   }
 ]

@@ -102,6 +102,17 @@ The same in async form, with `AsyncClient` and `await` on every call.
 - `billing.get_topup_session(id, check_checkout=True)` asks Stripe about the hosted Checkout of an open
   top-up. `checkout_status` reads `open`, `complete`, `processing` or `expired` while the wallet waits
   for Stripe's event.
+- `projects` gives each of your customers a project inside one organization. `identity.create_api_key`,
+  `agents.create` and `webhooks.create` take `project_id` to bind a key, an agent or a webhook to it.
+  `projects.usage(project_id, interval="month")` reads one project's faxes, pages and spend.
+- An API key bound to a project never reads the wallet. `billing.balance()` then reads `scope` `project`,
+  and `available_micro` is what the project's budgets leave, or `None` without one.
+- A number in SE, GB or DE needs the holder's details and documents. `numbers.requirements("SE")` names
+  them. `numbers.create_requirement_submission`, `update_requirement_submission`,
+  `upload_requirement_document` and `submit_requirement_submission` hand them in. Pass the submission's id to
+  `numbers.create_order(requirement_submission_id=...)`.
+- `billing.authenticate_topup_session(id)` answers the page where a cardholder confirms an automatic
+  top-up with their bank. The top-up reads `action_required` until then.
 - `faxes.wait(fax_id)` and `approvals.wait(approval_id)` poll with a timeout.
 - `verify_webhook(secret, headers, body)` checks the Standard Webhooks signature on a delivery.
 - Models are pydantic v2, generated from the public OpenAPI document. Money is an integer count of
@@ -129,14 +140,15 @@ each call needs.
 | `ffa.faxes` | `create`, `list`, `iter`, `get`, `wait`, `list_events`, `list_attempts`, `get_receipt`, `get_receipt_pdf`, `cancel` |
 | `ffa.webhooks` | `list`, `create`, `update`, `delete`, `rotate_secret`, `test`, `list_deliveries`, `get_delivery`, `replay_delivery` |
 | `ffa.events` | `list`, `iter` |
-| `ffa.billing` | `balance`, `list_ledger`, `iter_ledger`, `statement`, `iter_statement`, `statement_csv`, `iter_topup_sessions`, `iter_invoices`, settings, top-ups, `cancel_topup_session`, auto top-ups, budgets, `delete_budget`, `usage`, exports, invoices, `get_invoice_receipt`, `get_topup_receipt`, subscriptions, `create_portal_session` |
+| `ffa.billing` | `balance`, `list_ledger`, `iter_ledger`, `statement`, `iter_statement`, `statement_csv`, `iter_topup_sessions`, `iter_invoices`, settings, top-ups, `cancel_topup_session`, `authenticate_topup_session`, auto top-ups, budgets, `delete_budget`, `usage`, exports, invoices, `get_invoice_receipt`, `get_topup_receipt`, `get_rate`, subscriptions, `create_portal_session` |
 | `ffa.platform` | `capabilities`, `service_status` |
 | `ffa.sandbox` | `list_scenarios`, `create_scenario`, `create_inbound_fax`, `reset` |
 | `ffa.approvals` | `request`, `request_help`, `list`, `iter`, `get`, `wait`, `approve`, `reject`, `revoke` |
 | `ffa.policies` | `list`, `create`, `effective`, `get_auto_send`, `set_auto_send`, `get`, `update`, `list_versions`, `evaluate`, `check_rules` |
 | `ffa.agents` | `list`, `create`, `get`, `update`, `archive`, `create_key`, `activity` |
 | `ffa.inbox` | `list`, `iter`, `get`, `update`, `delete`, `get_download`, `download` |
-| `ffa.numbers` | `coverage`, `inventory`, `create_order`, `list_orders`, `get_order`, `dismiss_order`, `list`, `get`, `update`, `release`, `check_portability`, `list_port_orders`, `create_port_order`, `get_port_order`, `create_port_out_request`, `verify_sender` |
+| `ffa.numbers` | `coverage`, `inventory`, `create_order`, `list_orders`, `get_order`, `dismiss_order`, `cancel_order`, `list`, `get`, `update`, `release`, `check_portability`, `list_port_orders`, `create_port_order`, `get_port_order`, `create_port_out_request`, `verify_sender`, `requirements`, `list_requirement_submissions`, `create_requirement_submission`, `get_requirement_submission`, `update_requirement_submission`, `upload_requirement_document`, `submit_requirement_submission` |
+| `ffa.projects` | `list`, `create`, `get`, `update`, `usage` |
 | `ffa.extractions` | `create`, `list`, `iter`, `get`, `correct`, `classify`, `list_classifications`, `iter_classifications`, `get_classification`, `summarize`, `list_summaries`, `iter_summaries`, `get_summary`, `list_schemas`, `create_schema`, `get_schema` |
 | `ffa.organizations` | `list`, `current`, `update_current`, `request_data_export`, `request_data_deletion`, `list_data_requests`, `withdraw_data_deletion`, `download_export_archive`, `fax_history_csv`, `audit_csv` |
 | `ffa.members` | `list`, `update`, `remove`, `list_invitations`, `invite`, `resend_invitation`, `link_invitation`, `revoke_invitation` |
@@ -172,6 +184,9 @@ except APIError as exc:
 `PaymentRequiredError` (402), `InvalidRequestError` (400, 422), `RateLimitedError` (429) and
 `ServerError` (5xx) are all `APIError`. `APIConnectionError` and `APITimeoutError` mean the API was
 not reached.
+
+`PaymentRequiredError.environment` is `live` or `test`, the environment of the refused wallet. Test credit
+cannot be bought, so hand `top_up_url` to a person only on a live refusal.
 
 `NotFoundError.field` names the id that was not found when the API says which: on a quote it is
 `document_id` or `from`. `ConflictError.state` is the state of a fax whose receipt was asked for
@@ -330,7 +345,7 @@ ruff check src tests && mypy src
 sh scripts/truthcheck.sh
 ```
 
-`spec/openapi.yaml` follows the public document at API version 1.21.3. It has the same 165 operations and no schema that document lacks.
+`spec/openapi.yaml` follows the public document at API version 1.24.25. It has the same 180 operations and no schema that document lacks.
 It also declares fields a route returns beyond the public schemas, in `InboxItemSummary` and `ExtractionPage`.
 0.5.0 removed the two validation error schemas, because the server never sent that shape.
 0.6.0 removed two cost fields of an extraction, because the server stopped sending them.
@@ -339,6 +354,7 @@ It also declares fields a route returns beyond the public schemas, in `InboxItem
 0.10.0 removed the 70 schemas of earlier server documents that no operation reaches, such as those of the admin console.
 0.11.0 leaves `SubscriptionList.plan` optional, where the public document requires it.
 0.11.1 leaves `Subscription.cancel_at` and `Subscription.ends_at` optional, where the public document requires them.
+0.12.0 leaves `environment` in the details of `InsufficientBalance` optional, where the public document requires it.
 `scripts/gen_models.py` writes a model only for a schema an operation reaches, through its paths, a shared response or a field.
 If a refresh brings in a schema that no operation reaches, it gets no model and `tests/test_removed_models.py` fails.
 To refresh it, merge the public document while preserving existing declarations, then run `uv run python scripts/gen_models.py`.

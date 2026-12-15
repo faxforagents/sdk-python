@@ -33,3 +33,8 @@ The tests add the API 1.17.0 fields (`queue`, `aup_accepted`, `status_url`, `top
 Ids, addresses, the token and the checkout address are test values.
 At API 1.21.0, server revision `a8e44c1174b926e359d9625847d4e347b98290cb`, each order gains `refund_pending_micro` from `onetime/service.py`.
 It is 0 for an order that is not refunding.
+At API 1.24.25, server revision `179a7ee309fff356f1eb22c6e2ab5aec7508caf3`, the top-up session gains `action_required_at` from `billing/wallet.py`.
+The cases added at that release follow `project_json` in `projects/service.py` and `submission_json` in `numbers/requirements.py`.
+The requirement fields are the made-up test list of `_sandbox_requirements`.
+The balance of an API key bound to a project follows `_project_balance` in `api/routes/billing.py`.
+The 3-D Secure answer follows `TopupAuthentication` with a top-up in `action_required`.

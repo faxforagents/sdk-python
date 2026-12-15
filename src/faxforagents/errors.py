@@ -119,9 +119,19 @@ class PaymentRequiredError(APIError):
     def top_up_url(self) -> str | None:
         """``details["top_up_url"]``: the dashboard page where a person adds funds, else ``None``.
 
-        A key cannot top up. Servers send it since API 1.17.0."""
+        A key cannot top up. Servers send it since API 1.17.0. Test credit cannot be bought, so the page is
+        for a person only when ``environment`` is ``live``."""
         url = self.details.get("top_up_url") if isinstance(self.details, dict) else None
         return url if isinstance(url, str) else None
+
+    @property
+    def environment(self) -> str | None:
+        """``details["environment"]``: ``live`` or ``test``, the environment of the key that asked, else
+        ``None``.
+
+        A test wallet is never topped up with money. Servers send it since API 1.24.24."""
+        value = self.details.get("environment") if isinstance(self.details, dict) else None
+        return value if isinstance(value, str) else None
 
     @property
     def one_time_offer(self) -> OneTimeOffer | None:

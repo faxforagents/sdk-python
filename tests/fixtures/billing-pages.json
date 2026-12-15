@@ -58,6 +58,7 @@
             "created_at": "2026-11-02T00:00:00Z",
             "expires_at": null,
             "completed_at": "2026-11-02T00:00:00Z",
+            "action_required_at": null,
             "checkout_status": null
           }
         ],
@@ -80,6 +81,7 @@
             "created_at": "2026-11-02T00:00:00Z",
             "expires_at": null,
             "completed_at": "2026-11-02T00:00:00Z",
+            "action_required_at": null,
             "checkout_status": null
           }
         ],
